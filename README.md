@@ -4,4 +4,4 @@ Project Name: ONE-EYES
 Student ID: CSE2302029010
 Submitted By: Jisan Halder
 Submitted to: Zarin Hadika
-Project Link: https://quiet-stroopwafel-b392ef.netlify.app/
+Project Link: https://wondrous-cuchufli-ca58f1.netlify.app/
