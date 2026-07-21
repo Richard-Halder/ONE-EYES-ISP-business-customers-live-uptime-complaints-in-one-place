@@ -6,6 +6,10 @@
 <title>ONE EYES | ISP Corporate Monitoring Portal</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600;700&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<!-- Socket.IO client — talks to the ONE-EYES real-time backend (server.js).
+     If no backend is reachable, the app falls back to an on-page simulation
+     so you can still see exactly how the real-time behavior works. -->
+<script src="https://cdn.socket.io/4.7.5/socket.io.min.js"></script>
 <style>
   :root{
     --bg:#0B1220;
@@ -164,7 +168,17 @@
   .topbar .sub{color:var(--text-dim);font-size:13px;margin-top:3px;}
   .status-live{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--text-dim);}
   .status-live .dot{color:var(--accent);animation:blink 1.8s infinite;}
+  .status-live.is-reconnecting .dot{color:var(--warn);animation:blink .9s infinite;}
+  .status-live.is-simulated .dot{color:var(--info);}
+  .status-live.is-offline .dot{color:var(--danger);animation:none;opacity:1;}
   @keyframes blink{50%{opacity:.35;}}
+
+  /* flash a row/card briefly when a real-time event touches it */
+  @keyframes flash-update{
+    0%{background:rgba(91,141,239,.22);}
+    100%{background:transparent;}
+  }
+  .just-updated{animation:flash-update 1.4s ease-out;}
 
   .section{display:none;margin-top:26px;}
   .section.active{display:block;}
@@ -372,7 +386,7 @@
           <h2>Network Overview</h2>
           <div class="sub" id="overview-sub">Live status for your company's monitored connections</div>
         </div>
-        <div class="status-live"><span class="dot">&#9679;</span> Live &middot; updated just now</div>
+        <div class="status-live" id="conn-badge"><span class="dot">&#9679;</span> <span id="conn-badge-text">Connecting&hellip;</span></div>
       </div>
 
       <div class="grid grid-4" style="margin-top:20px;">
@@ -555,7 +569,7 @@
   </main>
 </div>
 
-<div class="toast" id="toast"><span class="dot">&#9679;</span><span id="toast-text">Saved</span></div>
+<div class="toast" id="toast"><span class="dot" id="toast-dot">&#9679;</span><span id="toast-text">Saved</span></div>
 
 <script>
 /* ============================================================
@@ -577,13 +591,19 @@ const state = {
     { from:'them', text:"Hi! This is Rafi from FiberLink NOC support. How can I help with your network today?", time:'09:14' }
   ],
   devices: [
-    { name:'HQ Core Router', ip:'10.20.0.1', status:'up', uptime:'99.99%', latency:'6 ms' },
-    { name:'Branch-01 Uplink', ip:'10.20.4.1', status:'up', uptime:'99.95%', latency:'14 ms' },
-    { name:'Branch-02 Uplink', ip:'10.20.6.1', status:'warn', uptime:'98.10%', latency:'62 ms' },
-    { name:'Data Center Fiber', ip:'10.20.9.1', status:'up', uptime:'100.00%', latency:'3 ms' },
-    { name:'Backup 4G Failover', ip:'10.20.99.1', status:'down', uptime:'0.00%', latency:'&mdash;' }
+    { id:'circuit-hq-core', name:'HQ Core Router', ip:'10.20.0.1', status:'up', uptime:'99.99%', latency:'6 ms' },
+    { id:'circuit-branch-01', name:'Branch-01 Uplink', ip:'10.20.4.1', status:'up', uptime:'99.95%', latency:'14 ms' },
+    { id:'circuit-branch-02', name:'Branch-02 Uplink', ip:'10.20.6.1', status:'warn', uptime:'98.10%', latency:'62 ms' },
+    { id:'circuit-dc-fiber', name:'Data Center Fiber', ip:'10.20.9.1', status:'up', uptime:'100.00%', latency:'3 ms' },
+    { id:'circuit-4g-backup', name:'Backup 4G Failover', ip:'10.20.99.1', status:'down', uptime:'0.00%', latency:'&mdash;' }
   ],
-  bandwidth: [62,71,55,80,74,90,68] // % of daily cap, last 7 days
+  bandwidth: [62,71,55,80,74,90,68], // % of daily cap, last 7 days
+  notifications: [
+    { icon:'warn', text:'Branch-02 Uplink latency elevated (62ms)', time:'12 min ago' },
+    { icon:'down', text:'Backup 4G Failover unreachable', time:'1 hr ago' },
+    { icon:'info', text:'Scheduled maintenance window Jul 21, 02:00–04:00', time:'Yesterday' },
+    { icon:'up', text:'HQ Core Router uptime restored to 100%', time:'2 days ago' }
+  ]
 };
 let ticketCounter = 10232;
 
@@ -638,6 +658,7 @@ function handleRegister(e){
 }
 
 function handleLogout(){
+  stopRealtime();
   state.currentUser = null;
   document.getElementById('app-view').classList.remove('active');
   document.getElementById('auth-view').style.display = 'flex';
@@ -659,6 +680,7 @@ function enterApp(){
   renderNotifications();
   renderChat();
   renderComplaints();
+  startRealtime();
 }
 
 /* ---------------- NAVIGATION ---------------- */
@@ -672,7 +694,7 @@ function renderDevices(){
   const map = { up:['up','Operational'], warn:['warn','Degraded'], down:['down','Offline'] };
   document.getElementById('devices-table').innerHTML = state.devices.map(d => {
     const [cls,label] = map[d.status];
-    return `<tr>
+    return `<tr id="row-${d.id}" data-device-id="${d.id}">
       <td>${d.name}</td>
       <td class="ip">${d.ip}</td>
       <td><span class="pill ${cls}"><span class="dot"></span>${label}</span></td>
@@ -680,6 +702,22 @@ function renderDevices(){
       <td class="mono">${d.latency}</td>
     </tr>`;
   }).join('');
+  updateAlertSummary();
+}
+
+/* Recompute the "Active Alerts" stat card straight from live device state,
+   instead of the hardcoded number the static mockup shipped with. */
+function updateAlertSummary(){
+  const degraded = state.devices.filter(d => d.status === 'warn').length;
+  const down = state.devices.filter(d => d.status === 'down').length;
+  const total = degraded + down;
+  const valEl = document.getElementById('alert-count');
+  const deltaEl = valEl.nextElementSibling;
+  valEl.textContent = total;
+  valEl.style.color = total === 0 ? 'var(--accent)' : down > 0 ? 'var(--danger)' : 'var(--warn)';
+  deltaEl.textContent = total === 0
+    ? 'All links nominal'
+    : [down ? `${down} offline` : null, degraded ? `${degraded} degraded` : null].filter(Boolean).join(', ');
 }
 
 function renderBandwidth(){
@@ -691,13 +729,7 @@ function renderBandwidth(){
 }
 
 function renderNotifications(){
-  const notifs = [
-    { icon:'warn', text:'Branch-02 Uplink latency elevated (62ms)', time:'12 min ago' },
-    { icon:'down', text:'Backup 4G Failover unreachable', time:'1 hr ago' },
-    { icon:'info', text:'Scheduled maintenance window Jul 21, 02:00–04:00', time:'Yesterday' },
-    { icon:'up', text:'HQ Core Router uptime restored to 100%', time:'2 days ago' }
-  ];
-  document.getElementById('notif-list').innerHTML = notifs.map(n => `
+  document.getElementById('notif-list').innerHTML = state.notifications.map(n => `
     <div style="display:flex;gap:10px;align-items:flex-start;">
       <span class="pill ${n.icon}" style="padding:5px;margin-top:2px;"><span class="dot"></span></span>
       <div>
@@ -706,6 +738,13 @@ function renderNotifications(){
       </div>
     </div>
   `).join('');
+}
+
+/* Push a fresh entry onto the live notification feed (used by the real-time engine below) */
+function pushNotification(icon, text){
+  state.notifications.unshift({ icon, text, time:'Just now' });
+  state.notifications = state.notifications.slice(0, 6);
+  renderNotifications();
 }
 
 /* ---------------- LIVE CHAT ---------------- */
@@ -816,12 +855,229 @@ function changePassword(e){
 
 /* ---------------- TOAST ---------------- */
 let toastTimer;
-function toast(msg){
+const TOAST_COLORS = { info:'var(--info)', up:'var(--accent)', warn:'var(--warn)', down:'var(--danger)' };
+function toast(msg, severity){
   const el = document.getElementById('toast');
   document.getElementById('toast-text').textContent = msg;
+  document.getElementById('toast-dot').style.color = TOAST_COLORS[severity] || 'var(--accent)';
   el.classList.add('show');
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => el.classList.remove('show'), 2400);
+  toastTimer = setTimeout(() => el.classList.remove('show'), 4200);
+  playAlertTone(severity);
+}
+
+/* Momentarily highlight a table row/card so a real-time change is easy to spot */
+function flashElement(el){
+  if(!el) return;
+  el.classList.remove('just-updated');
+  void el.offsetWidth; // restart animation
+  el.classList.add('just-updated');
+}
+
+/* ============================================================
+   REAL-TIME ENGINE
+   ------------------------------------------------------------
+   This is the piece that actually makes the dashboard "live".
+
+   It tries to open a Socket.IO connection to the ONE-EYES backend
+   (see server.js from the earlier response — the endpoints and
+   event names below match it exactly: UPTIME_ALERT, NEW_COMPLAINT,
+   TICKET_STATUS_UPDATE). If that backend isn't reachable — e.g.
+   you're just opening this HTML file locally with no server running
+   — it automatically drops into SIMULATION MODE after a short
+   timeout, generating the same events on a timer so you can see
+   exactly how the live behavior works without standing up any
+   infrastructure. Swap SOCKET_URL for your real backend and it
+   starts using the live data with zero other changes.
+============================================================ */
+const REALTIME = {
+  SOCKET_URL: window.ONE_EYES_SOCKET_URL || 'http://localhost:4000',
+  CONNECT_TIMEOUT_MS: 3000,     // how long to wait before falling back to simulation
+  socket: null,
+  simTimer: null,
+  simComplaintTimer: null,
+  mode: 'idle' // idle | connecting | live | reconnecting | simulated | offline
+};
+
+/* ---------- WebAudio alert tone (no external sound file needed) ---------- */
+let audioCtx;
+document.addEventListener('click', () => {
+  if(audioCtx && audioCtx.state === 'suspended') audioCtx.resume();
+}, { once: true });
+function playAlertTone(severity){
+  try{
+    if(!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    const osc = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    osc.frequency.value = severity === 'down' ? 880 : severity === 'warn' ? 660 : 440;
+    osc.type = 'sine';
+    gain.gain.setValueAtTime(0.0001, audioCtx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.12, audioCtx.currentTime + 0.02);
+    gain.gain.exponentialRampToValueAtTime(0.0001, audioCtx.currentTime + 0.35);
+    osc.connect(gain).connect(audioCtx.destination);
+    osc.start();
+    osc.stop(audioCtx.currentTime + 0.4);
+  }catch(e){ /* autoplay can be blocked until the user interacts with the page — that's fine */ }
+}
+
+/* ---------- connection badge ---------- */
+function setConnMode(mode){
+  REALTIME.mode = mode;
+  const badge = document.getElementById('conn-badge');
+  const label = document.getElementById('conn-badge-text');
+  badge.className = 'status-live' + (mode === 'reconnecting' ? ' is-reconnecting'
+                    : mode === 'simulated' ? ' is-simulated'
+                    : mode === 'offline' ? ' is-offline' : '');
+  label.textContent = {
+    connecting:  'Connecting…',
+    live:        'Live · connected to backend',
+    reconnecting:'Reconnecting…',
+    simulated:   'Demo mode · simulated live data',
+    offline:     'Offline · retrying…'
+  }[mode] || mode;
+}
+
+/* ---------- start / stop ---------- */
+function startRealtime(){
+  setConnMode('connecting');
+
+  if(typeof io === 'undefined'){
+    // Socket.IO script itself failed to load (e.g. no internet in this sandbox) — go straight to simulation
+    startSimulation();
+    return;
+  }
+
+  const socket = io(REALTIME.SOCKET_URL, {
+    transports: ['websocket', 'polling'],
+    reconnection: true,
+    reconnectionAttempts: Infinity,
+    reconnectionDelay: 1000,
+    reconnectionDelayMax: 8000,
+    timeout: REALTIME.CONNECT_TIMEOUT_MS
+  });
+  REALTIME.socket = socket;
+
+  // If we can't reach a real backend within CONNECT_TIMEOUT_MS, show the
+  // live-feeling behavior anyway via simulation, instead of leaving the
+  // dashboard looking frozen on "Connecting…".
+  const fallbackTimer = setTimeout(() => {
+    if(REALTIME.mode !== 'live') startSimulation();
+  }, REALTIME.CONNECT_TIMEOUT_MS);
+
+  socket.on('connect', () => {
+    clearTimeout(fallbackTimer);
+    stopSimulation();
+    setConnMode('live');
+  });
+
+  socket.on('disconnect', () => setConnMode('reconnecting'));
+  socket.io.on('reconnect_attempt', () => setConnMode('reconnecting'));
+  socket.io.on('reconnect', () => setConnMode('live'));
+
+  socket.on('connect_error', () => {
+    // Backend not reachable — the fallbackTimer above will engage simulation mode.
+  });
+
+  // ---- the three real-time event types the backend broadcasts ----
+  socket.on('UPTIME_ALERT', handleUptimeAlert);
+  socket.on('NEW_COMPLAINT', (evt) => handleNewComplaint(evt.payload || evt));
+  socket.on('TICKET_STATUS_UPDATE', (evt) => handleTicketStatusUpdate(evt.payload || evt));
+}
+
+function stopRealtime(){
+  if(REALTIME.socket){ REALTIME.socket.disconnect(); REALTIME.socket = null; }
+  stopSimulation();
+  setConnMode('idle');
+}
+
+/* ---------- shared event handlers (used by BOTH live socket + simulation) ---------- */
+function handleUptimeAlert(evt){
+  const device = state.devices.find(d => d.id === evt.circuitId);
+  if(!device) return;
+  const previous = device.status;
+  if(previous === evt.status) return; // no real transition — nothing to show
+
+  device.status = evt.status;
+  if(evt.latencyMs != null) device.latency = `${evt.latencyMs} ms`;
+  device.uptime = evt.status === 'down' ? '0.00%' : device.uptime;
+
+  renderDevices();
+  flashElement(document.getElementById('row-' + device.id));
+
+  const severity = evt.status === 'down' ? 'down' : evt.status === 'warn' ? 'warn' : 'up';
+  const verb = { up:'recovered — back online', warn:'degraded', down:'went OFFLINE' }[evt.status];
+  toast(`${device.name} ${verb}`, severity);
+  pushNotification(severity, `${device.name} ${verb}`);
+}
+
+function handleNewComplaint(ticket){
+  const priorityMap = { critical:'Critical', high:'High', medium:'Medium', low:'Low' };
+  state.complaints.unshift({
+    id: ticket.ticket_number || ticket.id,
+    subject: ticket.subject,
+    category: ticket.category || 'Network Outage',
+    priority: priorityMap[(ticket.priority || 'medium').toLowerCase()] || 'Medium',
+    status: 'Open',
+    date: (ticket.created_at || new Date().toISOString()).slice(0,10)
+  });
+  renderComplaints();
+  toast(`New ticket ${ticket.ticket_number || ticket.id}: ${ticket.subject}`, 'warn');
+  pushNotification('warn', `New complaint filed: ${ticket.subject}`);
+}
+
+function handleTicketStatusUpdate({ ticket, from, to }){
+  const local = state.complaints.find(c => c.id === (ticket.ticket_number || ticket.id));
+  if(!local) return;
+  const statusLabel = { open:'Open', acknowledged:'In Progress', in_progress:'In Progress', resolved:'Resolved', closed:'Closed' };
+  local.status = statusLabel[to] || to;
+  renderComplaints();
+  toast(`Ticket ${local.id} → ${local.status}`, to === 'resolved' ? 'up' : 'info');
+}
+
+/* ============================================================
+   SIMULATION MODE
+   Fires the exact same event shapes the real backend would emit,
+   on an interval, purely on this page — so "how real-time works"
+   is visible immediately with zero setup.
+============================================================ */
+function startSimulation(){
+  if(REALTIME.simTimer) return; // already running
+  setConnMode('simulated');
+
+  // Random circuit flaps every 6–12s
+  REALTIME.simTimer = setInterval(() => {
+    const device = state.devices[Math.floor(Math.random() * state.devices.length)];
+    const options = ['up','warn','down'].filter(s => s !== device.status);
+    const nextStatus = options[Math.floor(Math.random() * options.length)];
+    handleUptimeAlert({
+      circuitId: device.id,
+      status: nextStatus,
+      latencyMs: nextStatus === 'down' ? null : Math.floor(Math.random() * 80) + 4,
+      timestamp: new Date().toISOString()
+    });
+  }, 6000 + Math.random() * 6000);
+
+  // Occasional inbound complaint every ~25–40s, mirroring a customer filing via the portal
+  const sampleComplaints = [
+    { subject: 'Repeated disconnects on Branch-01 during peak hours', priority: 'high' },
+    { subject: 'Router reboot loop after firmware update', priority: 'critical' },
+    { subject: 'Requesting bandwidth upgrade quote', priority: 'low' },
+    { subject: 'VoIP call quality degraded since this morning', priority: 'medium' }
+  ];
+  REALTIME.simComplaintTimer = setInterval(() => {
+    const pick = sampleComplaints[Math.floor(Math.random() * sampleComplaints.length)];
+    handleNewComplaint({
+      ticket_number: 'TCK-' + (++ticketCounter),
+      subject: pick.subject,
+      priority: pick.priority,
+      created_at: new Date().toISOString()
+    });
+  }, 25000 + Math.random() * 15000);
+}
+
+function stopSimulation(){
+  clearInterval(REALTIME.simTimer); REALTIME.simTimer = null;
+  clearInterval(REALTIME.simComplaintTimer); REALTIME.simComplaintTimer = null;
 }
 </script>
 </body>
